@@ -84,10 +84,12 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         preview.observeAudioOutput()
+        preview.observeNowPlaying()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         preview.refreshMediaKeyAccess()
+        preview.observeNowPlaying()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -97,6 +99,7 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         preview.stop()
         preview.stopObservingAudioOutput()
+        preview.stopObservingNowPlaying()
     }
 }
 
@@ -106,9 +109,8 @@ struct PreviewView: View {
 
     private var statusMessage: String? {
         if let status = preview.status { return status }
-        if !preview.isRunning && !preview.hasActiveAudioOutput {
-            return "Click Start to begin playback."
-        }
+        if !preview.isAutoAdvanceEnabled { return "Automatic track changes stopped." }
+        if !preview.isRunning && preview.nowPlayingTrack == nil { return "Waiting for playback." }
         return nil
     }
 
@@ -121,79 +123,13 @@ struct PreviewView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            GeometryReader { geometry in
-                TimelineView(.animation(minimumInterval: 0.1, paused: !preview.isRunning)) { _ in
-                    let seconds = preview.remainingSeconds
-                    let digits = String(seconds)
-                    let numberColor = preview.countdownColorProgress.map {
-                        countdownColor(progress: $0)
-                    } ?? Color.primary
-                    let clockLabel = preview.phase == .gap ? "Remaining gap time" : "Remaining play time"
-                    let fontSize = max(1, min(geometry.size.height * 1.45,
-                                             geometry.size.width / (CGFloat(digits.count) * 0.62 + 0.28)))
-                    ZStack {
-                        if preview.isPlaying || preview.phase == .gap {
-                            Image(systemName: preview.isPlaying ? "play.fill" : "pause.fill")
-                                .font(.system(size: min(geometry.size.height, geometry.size.width) * 0.74))
-                                .foregroundStyle(.secondary.opacity(0.16))
-                                .accessibilityHidden(true)
-                        }
-                        Text(digits)
-                            .font(.system(size: fontSize, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(numberColor)
-                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.24 : 0.10), radius: 3, x: 0, y: 2)
-                            .frame(maxWidth: .infinity)
-                            .overlay(alignment: Alignment(horizontal: .trailing, vertical: .firstTextBaseline)) {
-                                Text("s")
-                                    .font(.system(size: max(12, fontSize * 0.14), weight: .medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .fixedSize(horizontal: false, vertical: true)
-                            .offset(y: -geometry.size.height * 0.04)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.1)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(clockLabel)
-                            .accessibilityValue("\(seconds) seconds")
-                    }
-                    .frame(width: geometry.size.width, height: geometry.size.height)
-                    .onChange(of: seconds) { _, remaining in
-                        preview.recordClockTick(remaining)
-                    }
-                }
-            }
-            .frame(minHeight: 120)
-            .padding(8)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 16))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16)
-                    .strokeBorder(.primary.opacity(colorScheme == .dark ? 0.08 : 0.04), lineWidth: 1)
-            }
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.16 : 0.05), radius: 8, x: 0, y: 3)
+            timerPanel
 
-            VStack(spacing: 10) {
-                durationSlider("Play duration", seconds: $preview.playSeconds, minimum: 1, snapTo: 90)
-                durationSlider("Gap duration", seconds: $preview.gapSeconds, minimum: 0)
-            }
-            .help("Duration changes apply to the next round.")
+            durationControls
 
             Divider()
 
-            HStack(spacing: 10) {
-                transportButton("Reset timer", icon: "arrow.counterclockwise", action: preview.reset)
-                    .disabled(!preview.isPlaying)
-                transportButton("Previous Track", icon: "backward.end.fill", action: preview.previousTrack)
-                    .disabled(!preview.canChangeTrack)
-                if preview.isRunning {
-                    transportButton("Stop", icon: "stop.fill", action: preview.stop)
-                } else {
-                    transportButton("Start", icon: "play.fill", action: preview.start)
-                        .keyboardShortcut(.defaultAction)
-                }
-                transportButton("Next Track", icon: "forward.end.fill", action: preview.nextTrack)
-                    .disabled(!preview.canChangeTrack)
-            }
-            .frame(maxWidth: .infinity)
+            transportControls
 
             if !preview.hasMediaKeyAccess {
                 HStack {
@@ -211,8 +147,9 @@ struct PreviewView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .frame(minWidth: 340)
+        .frame(minWidth: 360)
         .padding(20)
+        .background(DurationFieldFocus())
         .task { preview.checkMediaKeyAccessOnLaunch() }
         .alert("Allow media control", isPresented: Binding(
             get: { preview.showsAccessNotice },
@@ -231,40 +168,163 @@ struct PreviewView: View {
         }
     }
 
+    private var timerPanel: some View {
+        GeometryReader { geometry in
+            TimelineView(.animation(minimumInterval: 0.1, paused: !preview.isRunning || preview.phase == .paused)) { _ in
+                let seconds = preview.remainingSeconds
+                let showsSpinner = preview.phase == .changingTrack
+                let digits = String(seconds)
+                let numberColor = preview.countdownColorProgress.map {
+                    countdownColor(progress: $0)
+                } ?? Color.primary
+                let clockLabel = "Remaining play time"
+                let fontSize = max(1, min(geometry.size.height * 1.45,
+                                         geometry.size.width / (CGFloat(digits.count) * 0.62 + 0.28)))
+                ZStack {
+                    if preview.isPlaying || preview.phase == .paused {
+                        Image(systemName: preview.isPlaying ? "play.fill" : "pause.fill")
+                            .font(.system(size: min(geometry.size.height, geometry.size.width) * 0.74))
+                            .foregroundStyle(.secondary.opacity(0.16))
+                            .accessibilityHidden(true)
+                    }
+                    let numberText = Text(String(digits.dropLast()))
+                            .font(.system(size: fontSize, weight: .semibold, design: .monospaced))
+                            .foregroundColor(numberColor)
+                    let lastDigitText = Text(String(digits.suffix(1)))
+                            .font(.system(size: fontSize, weight: .semibold, design: .monospaced))
+                            .foregroundColor(numberColor)
+                            .kerning(-fontSize * 0.035)
+                    let unitText = Text("s")
+                            .font(.system(size: max(12, fontSize * 0.14), weight: .medium))
+                            .foregroundColor(.secondary)
+                    Text("\(numberText)\(lastDigitText)\(unitText)")
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.24 : 0.10), radius: 3, x: 0, y: 2)
+                        .fixedSize()
+                        .frame(maxWidth: .infinity)
+                        .offset(y: -geometry.size.height * 0.04)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.1)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(clockLabel)
+                        .accessibilityValue("\(seconds) seconds")
+                        .opacity(preview.nowPlayingTrack == nil && !showsSpinner ? 1 : 0.35)
+
+                    if showsSpinner {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .controlSize(.large)
+                            .scaleEffect(1.2)
+                            .accessibilityLabel("Changing track")
+                    } else if let track = preview.nowPlayingTrack {
+                        VStack(spacing: 6) {
+                            Text(track.title)
+                                .font(.system(size: max(24, geometry.size.height * 0.34), weight: .bold))
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.35)
+                            if !track.artist.isEmpty {
+                                Text(track.artist)
+                                    .font(.system(size: max(16, geometry.size.height * 0.18), weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.5)
+                            }
+                        }
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("Now playing: \(track.title)\(track.artist.isEmpty ? "" : " by \(track.artist)")")
+                    }
+                }
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .onChange(of: seconds) { _, remaining in
+                    preview.recordClockTick(remaining)
+                }
+            }
+            .id(preview.phase)
+        }
+        .frame(minHeight: 120)
+        .padding(8)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 16))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(.primary.opacity(colorScheme == .dark ? 0.08 : 0.04), lineWidth: 1)
+        }
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.16 : 0.05), radius: 8, x: 0, y: 3)
+    }
+
+    private var durationControls: some View {
+        durationSlider("Play duration", seconds: $preview.playSeconds, minimum: 1)
+            .frame(height: 50)
+            .help("Duration changes apply to the next round.")
+    }
+
+    private var transportControls: some View {
+        HStack(spacing: 8) {
+            transportButton("Reset timer", icon: "arrow.counterclockwise", action: preview.reset)
+                .disabled(!preview.canResetTimer)
+            transportButton("Previous Track", icon: "backward.end.fill", action: preview.previousTrack)
+                .disabled(!preview.canChangeTrack)
+            transportButton(preview.isSystemPlaying ? "Pause playback" : "Play", icon: preview.isSystemPlaying ? "pause.fill" : "play.fill", action: preview.toggleSystemPlayback)
+                .keyboardShortcut(.defaultAction)
+            transportButton("Next Track", icon: "forward.end.fill", action: preview.nextTrack)
+                .disabled(!preview.canChangeTrack)
+            Button {
+                if preview.isAutoAdvanceEnabled { preview.stop() }
+                else { preview.start() }
+            } label: {
+                Label(preview.isAutoAdvanceEnabled ? "Stop timer" : "Resume timer", systemImage: preview.isAutoAdvanceEnabled ? "stop.fill" : "timer")
+                    .font(.system(size: 12, weight: .medium))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(height: 36)
+            }
+            .buttonStyle(.bordered)
+            .help("Stop or resume automatic track changes without stopping playback.")
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     private func transportButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .labelStyle(.iconOnly)
                 .font(.system(size: 18, weight: .semibold))
-                .frame(width: 44, height: 44)
+                .frame(width: 28, height: 36)
         }
         .buttonStyle(.bordered)
         .accessibilityLabel(title)
         .help(title)
     }
 
-    private func durationSlider(_ label: String, seconds: Binding<Int>, minimum: Int, snapTo: Int? = nil) -> some View {
+    private func durationSlider(_ label: String, seconds: Binding<Int>, minimum: Int) -> some View {
         let maximum = Preview.maximumDurationSeconds
         let position = Binding<Double>(
             get: { log1p(Double(seconds.wrappedValue - minimum)) },
-            set: { value in
-                if let snapTo, abs(value - log1p(Double(snapTo - minimum))) <= 0.1 {
-                    seconds.wrappedValue = snapTo
-                } else {
-                    seconds.wrappedValue = minimum + Int(expm1(value).rounded())
-                }
-            }
+            set: { seconds.wrappedValue = minimum + Int(expm1($0).rounded()) }
         )
 
         return VStack(alignment: .leading, spacing: 4) {
-            HStack {
+            HStack(spacing: 8) {
                 Text(label)
-                Spacer()
-                Text("\(seconds.wrappedValue) s")
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                HStack(spacing: 4) {
+                    TextField(label, value: Binding(
+                        get: { seconds.wrappedValue },
+                        set: { seconds.wrappedValue = min(maximum, max(minimum, $0)) }
+                    ), format: .number.grouping(.never))
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 58)
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .padding(.trailing, 8)
-                    .accessibilityHidden(true)
+                    .accessibilityLabel("\(label) in seconds")
+                    .help("Enter an exact duration in seconds.")
+                    Text("s")
+                        .fixedSize()
+                        .accessibilityHidden(true)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.trailing, 8)
             }
             Slider(value: position, in: 0...log1p(Double(maximum - minimum))) {
                 Text(label)
@@ -272,6 +332,102 @@ struct PreviewView: View {
             .labelsHidden()
             .accessibilityValue("\(seconds.wrappedValue) seconds")
         }
+    }
+}
+
+private struct DurationFieldFocus: NSViewRepresentable {
+    func makeNSView(context: Context) -> FocusView { FocusView() }
+    func updateNSView(_ nsView: FocusView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: FocusView, coordinator: ()) {
+        nsView.stopMonitoring()
+    }
+
+    final class FocusView: NSView {
+        private var mouseMonitor: Any?
+        private var resignObserver: NSObjectProtocol?
+
+        override var acceptsFirstResponder: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stopMonitoring()
+            guard let window else { return }
+            window.initialFirstResponder = self
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                window.makeFirstResponder(self)
+            }
+            mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.window, event.window === window else { return }
+                    if !self.hitsTextField(event, in: window) {
+                        window.makeFirstResponder(self)
+                    }
+                }
+                return event
+            }
+            resignObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.window?.makeFirstResponder(self)
+                }
+            }
+        }
+
+        private func hitsTextField(_ event: NSEvent, in window: NSWindow) -> Bool {
+            guard let content = window.contentView else { return false }
+            let point = content.convert(event.locationInWindow, from: nil)
+            var view = content.hitTest(point)
+            while let candidate = view {
+                if let field = candidate as? NSTextField, field.isEditable { return true }
+                if let editor = candidate as? NSTextView, editor.isFieldEditor { return true }
+                view = candidate.superview
+            }
+            return false
+        }
+
+        func stopMonitoring() {
+            if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+            if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+            mouseMonitor = nil
+            resignObserver = nil
+        }
+    }
+}
+
+struct NowPlayingTrack: Decodable, Equatable, Sendable {
+    let title: String
+    let artist: String
+
+    static func decode(_ line: String) -> NowPlayingTrack? {
+        guard let track = try? JSONDecoder().decode(Self.self, from: Data(line.utf8)) else { return nil }
+        let title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        return Self(title: title, artist: track.artist.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+}
+
+struct NowPlayingSnapshot: Decodable, Equatable, Sendable {
+    let title: String
+    let artist: String
+    let identifier: String
+    let playing: Bool
+    let playerPID: Int
+
+    var track: NowPlayingTrack? {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        return NowPlayingTrack(title: title, artist: artist.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    var trackIdentity: String? {
+        guard let track else { return nil }
+        let identity = identifier.isEmpty ? "\(track.title)\u{0}\(track.artist)" : identifier
+        return "\(playerPID):\(identity)"
     }
 }
 
@@ -336,7 +492,7 @@ private enum MediaKeyError: LocalizedError {
             } else {
                 section = "Accessibility"
             }
-            return "Allow this copy of 90 seconds in System Settings → Privacy & Security → \(section). Quit and reopen the app, then click Start."
+            return "Allow this copy of 90 seconds in System Settings → Privacy & Security → \(section). Quit and reopen the app to resume automatic track changes."
         case .eventCreationFailed:
             return "Could not create the media key event."
         }
@@ -348,8 +504,8 @@ final class Preview: ObservableObject {
     @Published private(set) var diagnostics = ""
     private var diagnosticsOpen = false
 
-    enum Phase {
-        case idle, playing, changingTrack, gap
+    enum Phase: Hashable {
+        case idle, playing, changingTrack, paused
     }
 
     static let maximumDurationSeconds = 3_600
@@ -357,10 +513,10 @@ final class Preview: ObservableObject {
     @Published var playSeconds: Int {
         didSet { defaults.set(playSeconds, forKey: "playSeconds") }
     }
-    @Published var gapSeconds: Int {
-        didSet { defaults.set(gapSeconds, forKey: "gapSeconds") }
-    }
     @Published private(set) var status: String?
+    @Published private(set) var nowPlayingTrack: NowPlayingTrack?
+    @Published private(set) var playerIsPlaying: Bool?
+    @Published private(set) var isAutoAdvanceEnabled = true
     @Published private(set) var hasMediaKeyAccess = false
     @Published private(set) var showsAccessNotice = false
     @Published private(set) var hasActiveAudioOutput = false
@@ -368,11 +524,18 @@ final class Preview: ObservableObject {
     @Published private var phaseStart: ContinuousClock.Instant?
 
     private let defaults: UserDefaults
+    private var nowPlayingProcess: Process?
+    private var nowPlayingTask: Task<Void, Never>?
+    private var snapshotTask: Task<Void, Never>?
+    private var lastPlayerSnapshot: NowPlayingSnapshot?
+    private var lastTrackIdentity: String?
+    private var expectedTrackChangeUntil: ContinuousClock.Instant?
     private var didCheckAccessOnLaunch = false
     private var isRequestingMediaKeyAccess = false
     private var task: Task<Void, Never>?
     private var volumeBeforeFade: OutputVolume?
     private var phaseDuration: Duration = .zero
+    private var countdownTotalDuration: Duration = .zero
 
     private let audioSystem = AudioObjectID(kAudioObjectSystemObject)
     private var audioProcessList = AudioObjectPropertyAddress(
@@ -397,14 +560,122 @@ final class Preview: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let savedPlay = defaults.object(forKey: "playSeconds") as? Int ?? 90
-        let savedGap = defaults.object(forKey: "gapSeconds") as? Int ?? 10
         playSeconds = min(max(1, savedPlay), Self.maximumDurationSeconds)
-        gapSeconds = min(max(0, savedGap), Self.maximumDurationSeconds)
         refreshMediaKeyAccess()
+    }
+
+    func observeNowPlaying(bundle: Bundle = .main) {
+        guard nowPlayingProcess == nil,
+              let script = bundle.url(forResource: "NowPlayingBridge", withExtension: "pl"),
+              let frameworks = bundle.privateFrameworksURL else { return }
+        let library = frameworks.appendingPathComponent("NowPlayingBridge.dylib")
+        guard FileManager.default.fileExists(atPath: library.path) else { return }
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        process.arguments = [script.path, library.path]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            volumeLog.error("Could not start Now Playing: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+        nowPlayingProcess = process
+        nowPlayingTask = Task { [weak self] in
+            do {
+                for try await line in output.fileHandleForReading.bytes.lines {
+                    guard !Task.isCancelled else { break }
+                    guard let snapshot = try? JSONDecoder().decode(NowPlayingSnapshot.self, from: Data(line.utf8)) else { continue }
+                    self?.receivePlayerSnapshot(snapshot)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    volumeLog.error("Now Playing stream failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            try? output.fileHandleForReading.close()
+            if self?.nowPlayingProcess === process {
+                if process.isRunning { process.terminate() }
+                self?.snapshotTask?.cancel()
+                self?.nowPlayingTrack = nil
+                self?.playerIsPlaying = nil
+                self?.lastPlayerSnapshot = nil
+                self?.lastTrackIdentity = nil
+                self?.nowPlayingProcess = nil
+                self?.nowPlayingTask = nil
+            }
+        }
+    }
+
+    func stopObservingNowPlaying() {
+        snapshotTask?.cancel()
+        snapshotTask = nil
+        nowPlayingTask?.cancel()
+        nowPlayingTask = nil
+        if let process = nowPlayingProcess, process.isRunning { process.terminate() }
+        nowPlayingProcess = nil
+        nowPlayingTrack = nil
+        playerIsPlaying = nil
+        lastPlayerSnapshot = nil
+        lastTrackIdentity = nil
+    }
+
+    private func receivePlayerSnapshot(_ snapshot: NowPlayingSnapshot) {
+        snapshotTask?.cancel()
+        if playerIsPlaying != snapshot.playing || lastPlayerSnapshot == nil {
+            applyPlayerSnapshot(snapshot)
+            return
+        }
+        snapshotTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(120)) }
+            catch { return }
+            self?.applyPlayerSnapshot(snapshot)
+        }
+    }
+
+    private func applyPlayerSnapshot(_ snapshot: NowPlayingSnapshot) {
+        let trackChanged = lastTrackIdentity != nil && snapshot.trackIdentity != nil
+            && lastTrackIdentity != snapshot.trackIdentity
+        if let identity = snapshot.trackIdentity { lastTrackIdentity = identity }
+        if let deadline = expectedTrackChangeUntil, deadline < .now { expectedTrackChangeUntil = nil }
+        let wasOurTrackChange = trackChanged && expectedTrackChangeUntil != nil
+        if wasOurTrackChange { expectedTrackChangeUntil = nil }
+        lastPlayerSnapshot = snapshot
+        nowPlayingTrack = snapshot.track
+        playerIsPlaying = snapshot.playing
+
+        guard isAutoAdvanceEnabled, hasMediaKeyAccess else { return }
+        if snapshot.playerPID == 0 && snapshot.track == nil {
+            lastTrackIdentity = nil
+            _ = cancelRun()
+            return
+        }
+        if trackChanged && !wasOurTrackChange {
+            guard cancelRun() else { return }
+            if snapshot.playing { beginRun() }
+            else { preparePausedRound() }
+            recordDiagnostic("Player changed track externally. Reset the countdown without sending another track command.")
+            return
+        }
+        synchronizePlayerPlayback()
+    }
+
+    private func synchronizePlayerPlayback() {
+        guard isAutoAdvanceEnabled, hasMediaKeyAccess, let playerIsPlaying else { return }
+        if playerIsPlaying {
+            if phase == .paused { resumeRun() }
+            else if phase == .idle { beginRun() }
+        } else if phase == .playing {
+            pauseRunForPlayer()
+        }
     }
 
     func refreshMediaKeyAccess() {
         updateMediaKeyAccess(isGranted: CGPreflightPostEventAccess())
+        synchronizePlayerPlayback()
     }
 
     func checkMediaKeyAccessOnLaunch() {
@@ -429,6 +700,7 @@ final class Preview: ObservableObject {
         isRequestingMediaKeyAccess = false
         // An explicit request can show guidance again after a saved dismissal.
         showsAccessNotice = !hasMediaKeyAccess
+        synchronizePlayerPlayback()
     }
 
     private func updateMediaKeyAccess(isGranted: Bool) {
@@ -466,7 +738,9 @@ final class Preview: ObservableObject {
 
     var isRunning: Bool { phase != .idle }
     var isPlaying: Bool { phase == .playing }
-    var canChangeTrack: Bool { isPlaying }
+    var isSystemPlaying: Bool { playerIsPlaying ?? hasActiveAudioOutput }
+    var canResetTimer: Bool { isPlaying || phase == .paused }
+    var canChangeTrack: Bool { nowPlayingTrack != nil || isPlaying || hasActiveAudioOutput }
 
     var remainingSeconds: Int64 {
         let remaining = remainingDuration.components
@@ -475,8 +749,8 @@ final class Preview: ObservableObject {
     }
 
     var countdownColorProgress: Double? {
-        let duration = isRunning ? phaseDuration : .seconds(playSeconds)
-        guard duration >= .seconds(11) else { return nil }
+        let duration = isRunning ? countdownTotalDuration : .seconds(playSeconds)
+        guard duration >= .seconds(7) else { return nil }
         let remaining = remainingDuration
         if remaining >= duration * 9 / 10 { return 0 }
         if remaining <= duration / 10 { return 1 }
@@ -484,6 +758,7 @@ final class Preview: ObservableObject {
     }
 
     private var remainingDuration: Duration {
+        if phase == .paused { return phaseDuration }
         guard let phaseStart else { return .seconds(playSeconds) }
         let elapsed = max(.zero, phaseStart.duration(to: .now))
         return max(.zero, phaseDuration - elapsed)
@@ -579,28 +854,38 @@ final class Preview: ObservableObject {
     }
 
     func start() {
-        guard task == nil else { return }
-        refreshAudioOutput()
+        isAutoAdvanceEnabled = true
         do {
             try MediaKey.requestAccessIfNeeded()
             updateMediaKeyAccess(isGranted: true)
-            guard restoreVolume() else { return }
-            // The system media key toggles playback, so only send it when audio is idle.
-            if !hasActiveAudioOutput {
-                try MediaKey.playPause.post()
-                recordDiagnostic("Sent Play/Pause to start system playback.")
-            }
-            beginRun()
+            if playerIsPlaying == nil, hasActiveAudioOutput, task == nil { beginRun() }
+            else { synchronizePlayerPlayback() }
+        } catch {
+            handlePlaybackError(error)
+        }
+    }
+
+    func toggleSystemPlayback() {
+        let shouldPlay = !isSystemPlaying
+        do {
+            try MediaKey.requestAccessIfNeeded()
+            updateMediaKeyAccess(isGranted: true)
+            try MediaKey.playPause.post()
+            snapshotTask?.cancel()
+            playerIsPlaying = shouldPlay
+            synchronizePlayerPlayback()
+            status = nil
         } catch {
             handlePlaybackError(error)
         }
     }
 
     func reset() {
-        guard isPlaying else { return }
-        if cancelRun() {
-            beginRun()
-        }
+        guard canResetTimer else { return }
+        let wasPaused = phase == .paused
+        guard cancelRun() else { return }
+        if wasPaused { preparePausedRound() }
+        else { beginRun() }
     }
 
     func previousTrack() {
@@ -614,11 +899,12 @@ final class Preview: ObservableObject {
     private func changeTrack(_ key: MediaKey) {
         refreshAudioOutput()
         guard canChangeTrack else { return }
-        let restart = isPlaying
+        let restart = isAutoAdvanceEnabled && isSystemPlaying
         do {
             try MediaKey.requestAccessIfNeeded()
             updateMediaKeyAccess(isGranted: true)
             guard cancelRun() else { return }
+            expectedTrackChangeUntil = .now.advanced(by: .seconds(3))
             try key.post()
             if restart {
                 beginRun()
@@ -626,22 +912,45 @@ final class Preview: ObservableObject {
                 status = nil
             }
         } catch {
+            expectedTrackChangeUntil = nil
             handlePlaybackError(error)
         }
     }
 
     private func beginRun() {
         let play = Duration.seconds(playSeconds)
-        let gap = Duration.seconds(gapSeconds)
         status = nil
         beginPlaying(for: play)
         task = Task {
-            await run(play: play, gap: gap)
+            await run(play: play)
         }
     }
 
     func stop() {
+        isAutoAdvanceEnabled = false
         _ = cancelRun()
+    }
+
+    private func preparePausedRound() {
+        phaseDuration = .seconds(playSeconds)
+        countdownTotalDuration = phaseDuration
+        phaseStart = nil
+        phase = .paused
+    }
+
+    private func pauseRunForPlayer() {
+        task?.cancel()
+        task = nil
+        preparePausedRound()
+        _ = restoreVolume()
+        recordDiagnostic("Playback paused. Countdown reset to \(playSeconds)s.")
+    }
+
+    private func resumeRun() {
+        guard phase == .paused, restoreVolume() else { return }
+        let remaining = phaseDuration
+        beginPlaying(for: remaining, total: countdownTotalDuration)
+        task = Task { await run(play: remaining) }
     }
 
     private func cancelRun() -> Bool {
@@ -656,9 +965,8 @@ final class Preview: ObservableObject {
         phase = .idle
     }
 
-    private func run(play initialPlay: Duration, gap initialGap: Duration) async {
+    private func run(play initialPlay: Duration) async {
         var play = initialPlay
-        var gap = initialGap
         defer {
             if !Task.isCancelled {
                 clearRun()
@@ -670,32 +978,20 @@ final class Preview: ObservableObject {
                 guard let start = phaseStart else { return }
                 try await playPhase(from: start, duration: play)
 
-                // Pause the current track at zero volume and hold that level through the gap.
-                if gap > .zero {
-                    try MediaKey.playPause.post()
-                    recordDiagnostic("Gap enabled. Sent Play/Pause to pause the current track.")
-                    let gapStart = ContinuousClock.now
-                    phaseDuration = gap
-                    phaseStart = gapStart
-                    phase = .gap
-                    recordDiagnostic("Gap countdown started at \(gap.components.seconds)s.")
-                    try await Task.sleep(until: gapStart.advanced(by: gap), clock: .continuous)
-                    try Task.checkCancellation()
-                    recordDiagnostic("Gap complete.")
-                } else {
-                    recordDiagnostic("Gap disabled. Advancing immediately.")
-                }
-
                 // Send Next Track at zero, then fade back up before starting the play clock.
                 phase = .changingTrack
+                expectedTrackChangeUntil = .now.advanced(by: .seconds(3))
                 try MediaKey.nextTrack.post()
                 recordDiagnostic("Sent Next Track.")
                 try await fadeIn()
                 guard restoreVolume() else { return }
-                // Read both settings together when the next round begins.
+                // Apply the latest duration when the next round begins.
                 play = .seconds(playSeconds)
-                gap = .seconds(gapSeconds)
                 beginPlaying(for: play)
+                if playerIsPlaying == false {
+                    pauseRunForPlayer()
+                    return
+                }
             }
         } catch {
             guard !Task.isCancelled else { return }
@@ -705,16 +1001,17 @@ final class Preview: ObservableObject {
         }
     }
 
-    private func beginPlaying(for duration: Duration) {
+    private func beginPlaying(for duration: Duration, total: Duration? = nil) {
         phaseDuration = duration
+        countdownTotalDuration = total ?? duration
         phaseStart = .now
         phase = .playing
         recordDiagnostic("Play countdown started at \(duration.components.seconds)s.")
     }
 
     func recordClockTick(_ remaining: Int64) {
-        guard phase == .playing || phase == .gap else { return }
-        recordDiagnostic("\(phase == .gap ? "Gap" : "Play") time remaining: \(remaining)s.")
+        guard phase == .playing else { return }
+        recordDiagnostic("Play time remaining: \(remaining)s.")
     }
 
     private func playPhase(from start: ContinuousClock.Instant, duration: Duration) async throws {
