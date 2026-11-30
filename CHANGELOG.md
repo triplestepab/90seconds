@@ -4,23 +4,28 @@
 
 ### Added
 
-- Clear media-control permission instructions with **Request Permission**, **Open System Settings**, and **Dismiss** actions.
-- Native macOS permission requests on startup when access is missing and the notice has not been dismissed. A Request Permission button remains available after dismissal.
-- Permission checks at startup and when the app becomes active. Dismissal is remembered across launches and resets if previously granted access is lost.
-- Magnetic snapping around **90 seconds** on the Play duration slider.
-- Soft digit shadows and a subtle timer-panel border and shadow, with colors adapted for light and dark mode.
+- Display the current song title and artist over the countdown when system Now Playing metadata is available. Show a spinner while changing tracks.
+- Observe the system player's playback state and track changes. While automatic track changes are enabled, playback starts the timer, external skips reset it, and pausing resets it to the full configured duration. Resume playback to start a fresh countdown.
+- Add a permission dialog with **Request Permission**, **Open System Settings**, and **Dismiss** actions. Remember dismissal across launches and show the dialog again if previously granted access is lost.
+- Check media-control access at startup and when the app becomes active. Request missing permission at startup unless the dialog was dismissed; keep a Request Permission button available afterward.
+- Allow exact play-duration entry alongside the slider. The field does not take focus automatically; clicking outside it or leaving the window commits the edit and releases focus.
 
 ### Changed
 
-- Play and gap timers now count down from their configured durations to zero instead of counting elapsed time.
-- Replaced the minutes-and-seconds display with oversized, centered seconds digits and a small “s” aligned with the duration values.
-- Countdown numbers stay green above 90% remaining, gradually fade from green to red between 90% and 10%, and stay red at 10% and below. Counters configured for less than 11 seconds remain uncolored.
-- Replaced neon colors with a muted green-to-coral palette.
-- Play and gap durations can be edited during playback. Both values take effect together at the start of the next round; the current round keeps its original settings.
-- Updated accessibility labels and diagnostic messages to describe remaining seconds.
+- Count down remaining seconds instead of showing elapsed time in minutes and seconds. Use oversized, centered digits with a small “s” that follows the last digit.
+- Color countdowns of seven seconds or longer: green above 90% remaining, a gradual green-to-red transition between 90% and 10%, and red at 10% and below. Use muted colors adapted to light and dark mode, with digit shadows and a subtle panel border and shadow.
+- Separate the player's **Play/Pause** control from **Stop timer** and **Resume timer**. Stopping the timer leaves music playing and prevents external playback changes from restarting automatic skipping until the timer is resumed.
+- Keep Previous and Next available for the current player when the timer is stopped. Recognize app-initiated track changes so their metadata updates do not reset the countdown again.
+- Allow play-duration changes during playback; apply the new value when the next round begins.
+- Update the countdown immediately for app-initiated Play/Pause. Process external playback-state changes without the track-metadata debounce and monitor playback state every 250 milliseconds.
+- Update accessibility labels and diagnostic messages to describe remaining seconds.
 
-### Fixed
+### Removed
 
-- Start is available when no audio is playing and sends the system media playback command before starting the timer. Starting while audio is already playing does not toggle playback off.
-- Previous and Next are enabled after Start during the play phase, and disabled before Start, during gaps, and after Stop.
-- Opening System Settings no longer permanently dismisses the permission notice. Only the explicit Dismiss action saves that preference.
+- Remove the gap-duration control and timed pause between tracks. After fading out, advance directly to the next track and fade back to the saved volume.
+
+### Build and documentation
+
+- Compile and bundle the system metadata bridge as part of the normal Xcode app build. Include documentation for its private MediaRemote API integration.
+- Print the generated version at the start of `build.sh` and again after a successful build, signing, and verification.
+- Update the README workflow diagram for the countdown and direct track-change loop.

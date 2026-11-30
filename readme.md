@@ -2,7 +2,7 @@
 
 ## Demo
 
-![7 second demo](animation.gif)
+![15 second demo](animation.gif)
 
 ## Running
 
